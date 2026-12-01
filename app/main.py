@@ -9,17 +9,21 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import get_settings
 from app.core.database import dispose_db, get_session_factory, init_db
 from app.modules.access.router import router as access_router
-from app.modules.access.service import seed_default_data
+from app.modules.access.service import bootstrap_production_admin, seed_default_data
 from app.modules.agent.router import router as agent_router
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Gerencia o ciclo de vida de inicialização e encerramento do backend."""
+    settings = get_settings()
     await init_db()
     session_factory = get_session_factory()
     async with session_factory() as session:
-        await seed_default_data(session)
+        if settings.should_seed_demo_data:
+            await seed_default_data(session)
+        else:
+            await bootstrap_production_admin(session)
     try:
         yield
     finally:
@@ -33,10 +37,13 @@ def create_app() -> FastAPI:
     application = FastAPI(
         title="ClarIA Backend",
         description=(
-            "Backend em Monólito Modular da plataforma educacional adaptativa ClarIA "
-            "(EJA, MAPE-K e IA híbrida)."
+            "Backend em Monólito Modular da plataforma educacional inclusiva e adaptativa "
+            "ClarIA (Acessibilidade nativa, Ensino Fundamental, EJA, MAPE-K e IA híbrida)."
         ),
-        version="0.1.0",
+        version="0.2.0",
+        docs_url="/docs" if settings.should_expose_docs else None,
+        redoc_url="/redoc" if settings.should_expose_docs else None,
+        openapi_url="/openapi.json" if settings.should_expose_docs else None,
         lifespan=lifespan,
     )
 

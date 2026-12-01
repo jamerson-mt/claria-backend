@@ -379,6 +379,440 @@ class MockLLMAdapter:
                 )
             return result
 
+        # 0. Contexto local prioritário da atividade Alfabeto e Palavras (antes de SET_PREFERENCE)
+        if current_screen == "student_alphabet" and can("ACTIVITY_ACTION"):
+            explicit_accessibility = has_any(
+                (
+                    "desativ",
+                    "deslig",
+                    "silenci",
+                    "mudo",
+                    "para de falar",
+                    "tema claro",
+                    "modo claro",
+                    "tema escuro",
+                    "modo escuro",
+                    "aumentar a letra",
+                    "aumenta a letra",
+                    "letra maior",
+                    "letra grande",
+                    "texto maior",
+                    "ajustes",
+                    "configuracao",
+                    "configuracoes",
+                )
+            )
+            if not explicit_accessibility:
+                # 0A. Ensinar / mostrar as vogais
+                if has_any(("vogal", "vogais")):
+                    msg = (
+                        f"As cinco vogais são A, E, I, O e U{name_suffix}. "
+                        "Vamos ouvir cada uma delas agora!"
+                    )
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "ACTIVITY_ACTION",
+                                "target_id": "vowels",
+                                "params": {"command": "teach_vowels", "auto_run": True},
+                                "requires_confirmation": False,
+                                "confidence": 0.97,
+                            }
+                        ],
+                    )
+
+                # 0B. Ler todas as palavras da letra aberta
+                if has_any(("ouvir todas", "ler todas", "le as palavras", "ler as palavras")):
+                    msg = "Vou ler todas as palavras desta letra para você."
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "ACTIVITY_ACTION",
+                                "target_id": "read-all-words",
+                                "params": {"command": "read_letter_words", "auto_run": True},
+                                "requires_confirmation": False,
+                                "confidence": 0.96,
+                            }
+                        ],
+                    )
+
+                # 0C. Ouvir só a palavra inteira
+                if has_any(("so a palavra", "palavra inteira", "diz a palavra")):
+                    active_word = str(extra.get("active_word") or "").strip()
+                    msg = "Vou falar a palavra inteira agora."
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "ACTIVITY_ACTION",
+                                "target_id": "speak-whole-word",
+                                "params": {
+                                    "command": "speak_word",
+                                    "word": active_word or None,
+                                    "auto_run": True,
+                                },
+                                "requires_confirmation": False,
+                                "confidence": 0.96,
+                            }
+                        ],
+                    )
+
+                # 0D. Abrir / conhecer uma letra específica ("quero conhecer a letra M")
+                letter_pattern = (
+                    r"\b(?:letra|conhecer a letra|abrir a letra|"
+                    r"mostrar a letra|ver a letra)\s+([a-zç])\b"
+                )
+                letter_match = re.search(letter_pattern, raw_message.strip().lower())
+                if letter_match:
+                    chosen_letter = letter_match.group(1).upper()
+                    msg = f"Vamos conhecer a letra {chosen_letter} e ver as palavras dela!"
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "ACTIVITY_ACTION",
+                                "target_id": f"letter-{chosen_letter}",
+                                "params": {
+                                    "command": "open_letter",
+                                    "letter": chosen_letter,
+                                    "auto_run": True,
+                                },
+                                "requires_confirmation": False,
+                                "confidence": 0.97,
+                            }
+                        ],
+                    )
+
+                # 0E. Conhecer / ouvir / soletrar uma palavra específica
+                word_match = re.search(
+                    r"(?:soletra(?:r)?|como escreve|conhecer a palavra|ouvir a palavra|"
+                    r"coloca(?:r)? a palavra|palavra)\s+(?:a\s+|o\s+)?([A-Za-zÀ-ÖØ-öø-ÿ-]+)",
+                    raw_message.strip(),
+                    flags=re.IGNORECASE,
+                )
+                if word_match:
+                    chosen_word = word_match.group(1).strip()
+                    msg = f"Vou colocar a palavra {chosen_word} aqui para soletrarmos juntos!"
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "ACTIVITY_ACTION",
+                                "target_id": "custom-input",
+                                "params": {
+                                    "command": "spell_word",
+                                    "word": chosen_word,
+                                    "auto_run": True,
+                                },
+                                "requires_confirmation": False,
+                                "confidence": 0.97,
+                            }
+                        ],
+                    )
+
+                # 0F. Voltar para todas as letras / alfabeto
+                show_letters_tokens = (
+                    "todas as letras",
+                    "ver o alfabeto",
+                    "mostrar alfabeto",
+                    "outra letra",
+                )
+                if has_any(show_letters_tokens):
+                    msg = "Mostrando as vogais e todas as letras do alfabeto."
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "ACTIVITY_ACTION",
+                                "target_id": "alphabet",
+                                "params": {"command": "show_letters", "auto_run": True},
+                                "requires_confirmation": False,
+                                "confidence": 0.95,
+                            }
+                        ],
+                    )
+
+        # 0G. Contexto local prioritário da atividade Leitura e Compreensão
+        if current_screen == "student_reading":
+            explicit_accessibility_reading = has_any(
+                (
+                    "desativar o ouvir",
+                    "desativa o ouvir",
+                    "desligar voz",
+                    "silenci",
+                    "mudo",
+                    "para de falar",
+                    "tema claro",
+                    "modo claro",
+                    "tema escuro",
+                    "modo escuro",
+                    "aumentar a letra",
+                    "aumenta a letra",
+                    "letra maior",
+                    "letra grande",
+                    "texto maior",
+                    "ajustes",
+                    "configuracao",
+                    "configuracoes",
+                )
+            )
+            if not explicit_accessibility_reading:
+                wants_off = has_any(("desativ", "deslig", "tira", "tirar", "sair do", "normal"))
+
+                if has_any(("simplific", "mais facil", "resumir")) and can("ACTIVITY_ACTION"):
+                    enabled_val = not wants_off
+                    msg = (
+                        "Ativei a leitura simplificada para deixar as frases mais diretas."
+                        if enabled_val
+                        else "Voltei para o texto original."
+                    )
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "ACTIVITY_ACTION",
+                                "target_id": "toggle-simplified",
+                                "params": {
+                                    "command": "toggle_simplified",
+                                    "enabled": enabled_val,
+                                },
+                                "requires_confirmation": False,
+                                "confidence": 0.96,
+                            }
+                        ],
+                    )
+
+                if has_any(("divid", "bloco", "blocos", "etapa")) and can("ACTIVITY_ACTION"):
+                    enabled_val = not wants_off
+                    msg = (
+                        "Dividi o texto em blocos numerados para facilitar a leitura."
+                        if enabled_val
+                        else "Juntei o texto em formato contínuo novamente."
+                    )
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "ACTIVITY_ACTION",
+                                "target_id": "toggle-chunks",
+                                "params": {
+                                    "command": "toggle_chunks",
+                                    "enabled": enabled_val,
+                                },
+                                "requires_confirmation": False,
+                                "confidence": 0.96,
+                            }
+                        ],
+                    )
+
+                if has_any(("modo foco", "foco")) and can("ACTIVITY_ACTION"):
+                    enabled_val = not wants_off
+                    msg = (
+                        "Ativei o modo foco para deixar a tela ainda mais limpa."
+                        if enabled_val
+                        else "Saí do modo foco."
+                    )
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "ACTIVITY_ACTION",
+                                "target_id": "toggle-focus",
+                                "params": {
+                                    "command": "toggle_focus",
+                                    "enabled": enabled_val,
+                                },
+                                "requires_confirmation": False,
+                                "confidence": 0.96,
+                            }
+                        ],
+                    )
+
+                if has_any(("glossario", "significa", "o que e ")) and can("ACTIVITY_ACTION"):
+                    msg = "Abri o glossário com o significado das palavras deste texto."
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "ACTIVITY_ACTION",
+                                "target_id": "glossary",
+                                "params": {"command": "open_glossary", "text": raw_message.strip()},
+                                "requires_confirmation": False,
+                                "confidence": 0.95,
+                            }
+                        ],
+                    )
+
+                if has_any(("dica", "ajuda", "nao entendi", "explica")):
+                    if has_any(("explica", "nao entendi")) and can("ACTIVITY_ACTION"):
+                        msg = "Vou explicar a pergunta de um jeito bem claro."
+                        return (
+                            msg,
+                            msg,
+                            [
+                                {
+                                    "type": "ACTIVITY_ACTION",
+                                    "target_id": "help-explain",
+                                    "params": {"command": "explain_question"},
+                                    "requires_confirmation": False,
+                                    "confidence": 0.95,
+                                }
+                            ],
+                        )
+                    hint_action = (
+                        [
+                            {
+                                "type": "REQUEST_HINT",
+                                "target_id": "hint",
+                                "params": {},
+                                "requires_confirmation": False,
+                                "confidence": 0.96,
+                            }
+                        ]
+                        if can("REQUEST_HINT")
+                        else []
+                    )
+                    msg = "Sem pressa! Vou te mostrar uma dica para localizar a resposta no texto."
+                    return msg, msg, hint_action
+
+                if has_any(("enunciado", "pergunta", "alternativa", "opcoes")) and can(
+                    "ACTIVITY_ACTION"
+                ):
+                    msg = "Vou ler a pergunta e as alternativas agora."
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "ACTIVITY_ACTION",
+                                "target_id": "read-prompt",
+                                "params": {"command": "read_prompt"},
+                                "requires_confirmation": False,
+                                "confidence": 0.96,
+                            }
+                        ],
+                    )
+
+                read_text_tokens = (
+                    "ler o texto",
+                    "le o texto",
+                    "ouvir o texto",
+                    "ouvir texto",
+                    "le para mim",
+                    "le pra mim",
+                    "ler para mim",
+                    "ler pra mim",
+                )
+                if has_any(read_text_tokens) and can("ACTIVITY_ACTION"):
+                    msg = "Vou ler o texto em voz alta acompanhando cada frase."
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "ACTIVITY_ACTION",
+                                "target_id": "read-text",
+                                "params": {"command": "read_text"},
+                                "requires_confirmation": False,
+                                "confidence": 0.97,
+                            }
+                        ],
+                    )
+
+                if has_any(("proxima", "avancar", "seguir", "seguinte")) and can("NEXT_QUESTION"):
+                    msg = "Avançando para a próxima questão."
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "NEXT_QUESTION",
+                                "target_id": None,
+                                "params": {},
+                                "requires_confirmation": False,
+                                "confidence": 0.96,
+                            }
+                        ],
+                    )
+
+                if has_any(("anterior", "questao anterior")) and can("PREVIOUS_QUESTION"):
+                    msg = "Voltando para a questão anterior."
+                    return (
+                        msg,
+                        msg,
+                        [
+                            {
+                                "type": "PREVIOUS_QUESTION",
+                                "target_id": None,
+                                "params": {},
+                                "requires_confirmation": False,
+                                "confidence": 0.96,
+                            }
+                        ],
+                    )
+
+                # Selecionar alternativa A/B/C/D (e opcionalmente confirmar)
+                opt_match = re.search(
+                    r"\b(?:letra|opcao|alternativa)\s+([abcd])\b",
+                    normalized,
+                ) or re.search(
+                    r"\b(?:marca(?:r)?|escolh(?:o|er))\s+(?:a\s+)?([abcd])(?:\b)(?!\s+(?:letra|opcao|alternativa)\b)",
+                    normalized,
+                )
+                ordinal_map = {"primeira": "A", "segunda": "B", "terceira": "C", "quarta": "D"}
+                chosen_opt: str | None = opt_match.group(1).upper() if opt_match else None
+                if chosen_opt is None:
+                    for ord_word, letter_id in ordinal_map.items():
+                        if ord_word in normalized:
+                            chosen_opt = letter_id
+                            break
+
+                wants_submit = has_any(("confirm", "enviar", "responder"))
+                reading_actions: list[dict[str, Any]] = []
+                if chosen_opt and f"opt_{chosen_opt}" in option_ids and can("SELECT_OPTION"):
+                    reading_actions.append(
+                        {
+                            "type": "SELECT_OPTION",
+                            "target_id": f"opt_{chosen_opt}",
+                            "params": {"label": chosen_opt},
+                            "requires_confirmation": False,
+                            "confidence": 0.96,
+                        }
+                    )
+                if wants_submit and can("SUBMIT_ANSWER"):
+                    reading_actions.append(
+                        {
+                            "type": "SUBMIT_ANSWER",
+                            "target_id": None,
+                            "params": {},
+                            "requires_confirmation": False,
+                            "confidence": 0.96,
+                        }
+                    )
+                if reading_actions:
+                    if chosen_opt and wants_submit:
+                        msg = f"Marquei e confirmei a alternativa {chosen_opt}."
+                    elif chosen_opt:
+                        msg = (
+                            f"Marquei a alternativa {chosen_opt}{name_suffix}. "
+                            "Diga confirmar ou toque em Confirmar resposta quando estiver pronto."
+                        )
+                    else:
+                        msg = "Confirmando sua resposta agora."
+                    return msg, msg, reading_actions
+
         # 1. Ativar / desativar preferências (ouvir, ler-maior, falar) e tema em qualquer tela
         disable_tokens = (
             "desativ",
@@ -629,6 +1063,9 @@ class MockLLMAdapter:
         if current_screen == "student_session":
             exp_tokens = (
                 "experiencia",
+                "alfabeto",
+                "vogais",
+                "vogal",
                 "letras",
                 "palavras",
                 "soletrar",
@@ -637,7 +1074,7 @@ class MockLLMAdapter:
                 "primeira",
             )
             if has_any(exp_tokens):
-                msg = f"Perfeito! Destaquei a Experiência ClarIA para você{name_suffix}."
+                msg = f"Perfeito! Abrindo Alfabeto e Palavras para você{name_suffix}."
                 return msg, msg, select_or_highlight("experiencia")
             if has_any(("leitura", "texto", "textos", "compreensao", "segunda")):
                 msg = f"Certo! Destaquei Leitura e Compreensão para você{name_suffix}."

@@ -43,3 +43,6 @@ dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Exportações binárias de documentação (PDFs/ZIP para celular)
+docs/para_celular/

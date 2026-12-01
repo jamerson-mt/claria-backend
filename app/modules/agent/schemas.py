@@ -75,6 +75,7 @@ class FrontendActionType(StrEnum):
     HIGHLIGHT_ELEMENT = "HIGHLIGHT_ELEMENT"
     TOGGLE_MIC = "TOGGLE_MIC"
     SET_PREFERENCE = "SET_PREFERENCE"
+    ACTIVITY_ACTION = "ACTIVITY_ACTION"
     EXIT_ACTIVITY = "EXIT_ACTIVITY"
 
 
@@ -134,6 +135,12 @@ class LLMActionParams(BaseModel):
     selected_option_id: str | None = None
     enabled: bool | None = None
     theme: Literal["light", "dark"] | None = None
+    # Parâmetros reutilizáveis para controle dinâmico dentro de atividades (ACTIVITY_ACTION)
+    command: str | None = None
+    letter: str | None = None
+    word: str | None = None
+    text: str | None = None
+    auto_run: bool | None = None
 
 
 class LLMFrontendAction(BaseModel):
@@ -358,3 +365,49 @@ class SpeakRequest(BaseModel):
     student_id: str | None = None
     voice_id: str | None = None
     speech_rate: float | None = Field(default=None, ge=0.75, le=1.25)
+
+
+class AlphabetSpellingLetter(BaseModel):
+    """Unidade de soletração com letra exibida e pronúncia fonética PT-BR."""
+
+    char: str
+    display: str
+    phonetic: str
+    is_letter: bool
+
+
+class AlphabetValidateRequest(BaseModel):
+    """Entrada personalizada de letra ou palavra para a atividade de Alfabeto."""
+
+    text: str = Field(min_length=1, max_length=64)
+    student_id: str | None = None
+
+
+class AlphabetValidateResponse(BaseModel):
+    """Resposta moderada e normalizada pronta para exibição e soletração no app."""
+
+    allowed: bool
+    kind: Literal["letter", "word", "invalid"]
+    normalized_text: str = ""
+    display_text: str = ""
+    phonetic_letter: str | None = None
+    spelling: list[AlphabetSpellingLetter] = Field(default_factory=list)
+    reason_code: str | None = None
+    message: str | None = None
+
+
+class AlphabetSafetyJudge(BaseModel):
+    """Schema interno usado pelo LLM para moderação semântica de palavras customizadas."""
+
+    allowed: bool = Field(
+        description=(
+            "True apenas se a palavra/termo em PT-BR for apropriado e seguro para "
+            "uma atividade escolar de alfabetização (sem palavrões, ofensas, sexo explícito, "
+            "drogas ilícitas, crime, violência grave, autolesão ou discurso de ódio)."
+        )
+    )
+    category: str = Field(
+        default="safe",
+        max_length=40,
+        description="Categoria curta: safe, profanity, sexual, drugs, violence, hate ou invalid.",
+    )

@@ -1,0 +1,17 @@
+# Renomeie para Caddyfile na VPS e substitua pelo seu domínio real.
+# O Caddy gera e renova automaticamente o certificado HTTPS (Let's Encrypt).
+
+api.seudominio.com.br {
+    encode gzip zstd
+
+    reverse_proxy api:8000 {
+        flush_interval -1
+    }
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+}

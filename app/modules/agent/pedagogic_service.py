@@ -24,6 +24,10 @@ from app.modules.agent.models import (
     StudentAdaptiveProfile,
     TelemetryEventRecord,
 )
+from app.modules.agent.moderation import (
+    BLOCKED_FRIENDLY_MESSAGE,
+    validate_alphabet_lexical,
+)
 from app.modules.agent.prompts import (
     PROMPT_VERSION,
     build_system_instruction,
@@ -32,6 +36,10 @@ from app.modules.agent.prompts import (
 from app.modules.agent.schemas import (
     AgentInteractionResponse,
     AgentInteractRequest,
+    AlphabetSafetyJudge,
+    AlphabetSpellingLetter,
+    AlphabetValidateRequest,
+    AlphabetValidateResponse,
     CalibrationRequest,
     CalibrationResponse,
     FrontendAction,
@@ -58,6 +66,22 @@ logger = logging.getLogger(__name__)
 
 _IRREVERSIBLE_ACTIONS = frozenset(
     {FrontendActionType.SUBMIT_ANSWER, FrontendActionType.EXIT_ACTIVITY}
+)
+
+_MODERATION_CACHE_MAX = 512
+_moderation_cache: OrderedDict[str, bool] = OrderedDict()
+_moderation_cache_lock = threading.Lock()
+
+_ALPHABET_MODERATION_SYSTEM_PROMPT = (
+    "Você é o moderador pedagógico da ClarIA, uma plataforma escolar brasileira de "
+    "alfabetização (EJA e ensino básico). Avalie se o termo digitado pelo estudante "
+    "pode ser exibido, soletrado e pronunciado em sala de aula.\n"
+    "BLOQUEIE (allowed=false) se for: palavrão, xingamento chulo, gíria obscena, "
+    "conteúdo sexual explícito ou pornográfico, droga ilícita ou tráfico, crime, "
+    "violência grave, autolesão/suicídio, abuso ou discurso de ódio/racismo/preconceito.\n"
+    "PERMITA (allowed=true) palavras comuns do cotidiano, nomes próprios comuns, "
+    "alimentos, objetos domésticos, profissões, lugares, sentimentos e termos escolares.\n"
+    "Responda apenas no schema JSON solicitado."
 )
 
 
@@ -319,12 +343,31 @@ class PedagogicService:
         # Libera qualquer lock de escrita no SQLite antes das chamadas externas (Gemini/ElevenLabs)
         await self._db.commit()
 
+        extra = request.ui_context.extra if request.ui_context else {}
+        profile_meta = profile.metadata_json or {}
+        audience_profile = str(
+            extra.get("audience_profile")
+            or profile_meta.get("audience_profile")
+            or "eja"
+        )
+        age_group_raw = extra.get("age_group") or profile_meta.get("age_group")
+        age_group = str(age_group_raw) if age_group_raw else None
+        raw_difficulties = extra.get("difficulties") or profile_meta.get("difficulties")
+        difficulties = (
+            [str(item) for item in raw_difficulties if str(item).strip()]
+            if isinstance(raw_difficulties, list)
+            else None
+        )
+
         system_instruction = build_system_instruction(
             adaptations=adaptations,
             strategy=strategy,
             literacy_level=LiteracyLevel(profile.literacy_level),
             learning_goal=profile.learning_goal,
             input_modality=input_modality,
+            audience_profile=audience_profile,
+            age_group=age_group,
+            difficulties=difficulties,
         )
         user_prompt = build_user_turn_prompt(
             student_message=request.message,
@@ -368,12 +411,22 @@ class PedagogicService:
             auto_listen_after_speech=adaptations.auto_listen_after_speech,
         )
 
+        # Guarda server-side de moderação para palavras/letras enviadas em ACTIVITY_ACTION
+        assistant_message = structured.assistant_message
+        speech_text = structured.speech_text.strip() or structured.assistant_message.strip()
+        sanitized_actions, moderated_block = self._moderate_activity_actions(
+            actions=sanitized_actions,
+            ui_context=request.ui_context,
+        )
+        if moderated_block:
+            assistant_message = BLOCKED_FRIENDLY_MESSAGE
+            speech_text = BLOCKED_FRIENDLY_MESSAGE
+
         should_speak = (
             structured.should_speak
             or adaptations.auto_read_aloud
             or input_modality == InputModality.VOICE
         )
-        speech_text = structured.speech_text.strip() or structured.assistant_message.strip()
         speech, tts_provider = await self._build_speech_payload(
             text=speech_text,
             should_speak=should_speak,
@@ -400,7 +453,7 @@ class PedagogicService:
                 session_id=session.id,
                 role="assistant",
                 input_modality=input_modality.value,
-                content_text=structured.assistant_message,
+                content_text=assistant_message,
                 ui_adaptations_json=adaptations.model_dump(mode="json"),
                 frontend_actions_json=[
                     action.model_dump(mode="json") for action in sanitized_actions
@@ -418,7 +471,7 @@ class PedagogicService:
             raw_transcript=transcript,
             corrected_transcript=evaluated_transcript,
             transcript_confidence=transcript_confidence,
-            assistant_message=structured.assistant_message,
+            assistant_message=assistant_message,
             ui_adaptations=adaptations,
             frontend_actions=sanitized_actions,
             speech=speech,
@@ -543,6 +596,89 @@ class PedagogicService:
             voice_id=request.voice_id,
         )
         return speech
+
+    async def validate_alphabet_input(
+        self, request: AlphabetValidateRequest
+    ) -> AlphabetValidateResponse:
+        """Modera e prepara uma letra ou palavra personalizada para ouvir e soletrar."""
+        lexical = validate_alphabet_lexical(request.text)
+        if not lexical.allowed:
+            return AlphabetValidateResponse(
+                allowed=False,
+                kind="invalid",
+                normalized_text="",
+                display_text="",
+                phonetic_letter=None,
+                spelling=[],
+                reason_code=lexical.reason_code,
+                message=lexical.message,
+            )
+
+        # Segunda camada semântica via LLM (quando Gemini real está ativo) para gírias/ofensas novas
+        if lexical.needs_semantic_check and not self._adapters.is_mock:
+            cache_key = lexical.normalized_text
+            cached_allowed: bool | None = None
+            with _moderation_cache_lock:
+                if cache_key in _moderation_cache:
+                    _moderation_cache.move_to_end(cache_key)
+                    cached_allowed = _moderation_cache[cache_key]
+
+            if cached_allowed is None:
+                try:
+                    llm_result = await self._adapters.llm.generate_structured(
+                        LLMGenerationRequest(
+                            system_instruction=_ALPHABET_MODERATION_SYSTEM_PROMPT,
+                            user_input=f'Termo digitado pelo aluno: "{lexical.display_text}"',
+                            response_schema=AlphabetSafetyJudge,
+                            temperature=0.0,
+                            context={"task": "alphabet_moderation", "term": lexical.display_text},
+                        )
+                    )
+                    cached_allowed = bool(llm_result.parsed.allowed)
+                    with _moderation_cache_lock:
+                        _moderation_cache[cache_key] = cached_allowed
+                        _moderation_cache.move_to_end(cache_key)
+                        while len(_moderation_cache) > _MODERATION_CACHE_MAX:
+                            _moderation_cache.popitem(last=False)
+                except Exception:
+                    logger.warning(
+                        "Moderação semântica via LLM indisponível para '%s'; "
+                        "mantendo resultado do filtro lexical.",
+                        lexical.normalized_text,
+                        exc_info=True,
+                    )
+                    cached_allowed = True
+
+            if not cached_allowed:
+                return AlphabetValidateResponse(
+                    allowed=False,
+                    kind="invalid",
+                    normalized_text="",
+                    display_text="",
+                    phonetic_letter=None,
+                    spelling=[],
+                    reason_code="blocked_content",
+                    message=BLOCKED_FRIENDLY_MESSAGE,
+                )
+
+        return AlphabetValidateResponse(
+            allowed=True,
+            kind=lexical.kind,
+            normalized_text=lexical.normalized_text,
+            display_text=lexical.display_text,
+            phonetic_letter=lexical.phonetic_letter,
+            spelling=[
+                AlphabetSpellingLetter(
+                    char=item.char,
+                    display=item.display,
+                    phonetic=item.phonetic,
+                    is_letter=item.is_letter,
+                )
+                for item in lexical.spelling
+            ],
+            reason_code=None,
+            message=None,
+        )
 
     async def stream_speech(self, request: SpeakRequest) -> AsyncIterator[bytes]:
         """Faz streaming seguro do TTS no backend usando a taxa calibrada do estudante."""
@@ -820,6 +956,71 @@ class PedagogicService:
             )
 
         return sanitized
+
+    @staticmethod
+    def _moderate_activity_actions(
+        *,
+        actions: list[FrontendAction],
+        ui_context: UIContext | None,
+    ) -> tuple[list[FrontendAction], bool]:
+        """Valida palavras/letras em ACTIVITY_ACTION e evita desvio indevido para Acessibilidade."""
+        has_activity_action = any(
+            a.type
+            in (
+                FrontendActionType.ACTIVITY_ACTION,
+                FrontendActionType.SELECT_OPTION,
+                FrontendActionType.SUBMIT_ANSWER,
+                FrontendActionType.NEXT_QUESTION,
+                FrontendActionType.PREVIOUS_QUESTION,
+                FrontendActionType.REQUEST_HINT,
+            )
+            for a in actions
+        )
+        is_activity_screen = ui_context is not None and ui_context.current_screen in (
+            "student_alphabet",
+            "student_reading",
+        )
+        is_alphabet_screen = (
+            ui_context is not None and ui_context.current_screen == "student_alphabet"
+        )
+
+        cleaned: list[FrontendAction] = []
+        for action in actions:
+            # Se já existe ação da atividade, bloqueia SET_PREFERENCE acidental no mesmo turno
+            if (
+                is_activity_screen
+                and has_activity_action
+                and action.type == FrontendActionType.SET_PREFERENCE
+            ):
+                continue
+
+            if is_alphabet_screen and action.type == FrontendActionType.ACTIVITY_ACTION:
+                params = dict(action.params)
+                candidate = str(
+                    params.get("word") or params.get("text") or params.get("letter") or ""
+                ).strip()
+                if candidate:
+                    mod = validate_alphabet_lexical(candidate)
+                    if not mod.allowed:
+                        if mod.reason_code == "blocked_content":
+                            safe_rest = [
+                                item
+                                for item in actions
+                                if item.type == FrontendActionType.TOGGLE_MIC
+                            ]
+                            return safe_rest, True
+                        continue
+                    if params.get("word") is not None:
+                        params["word"] = mod.display_text
+                    if params.get("text") is not None:
+                        params["text"] = mod.display_text
+                    if params.get("letter") is not None and mod.kind == "letter":
+                        params["letter"] = mod.display_text
+                    action = action.model_copy(update={"params": params})
+
+            cleaned.append(action)
+
+        return cleaned, False
 
     @staticmethod
     def _build_welcome_message(adaptations: UIAdaptations) -> str:

@@ -20,6 +20,24 @@ class Settings(BaseSettings):
     database_url: str = "sqlite+aiosqlite:///./claria.db"
     cors_origins: str = "*"
 
+    # Provisionamento inicial: dados demo ficam desativados por padrão em produção
+    seed_demo_data: bool | None = None
+    bootstrap_admin_email: str = ""
+    bootstrap_admin_password: str = ""
+    bootstrap_admin_name: str = "Gestão Escolar"
+    bootstrap_school_name: str = "Escola ClarIA"
+
+    # Proteção operacional das rotas de IA em produção
+    agent_rate_limit_per_minute: int = 60
+    max_voice_upload_mb: int = 10
+
+    # Expiração de sessões de login e pareamento de tablets compartilhados
+    auth_session_ttl_minutes: int = 120
+    tablet_waiting_ttl_minutes: int = 10
+    tablet_waiting_idle_seconds: int = 90
+    tablet_paired_ttl_minutes: int = 180
+    tablet_code_cooldown_minutes: int = 60
+
     use_mock_ai: bool = True
     use_mock_llm: bool | None = None
     use_mock_tts: bool | None = None
@@ -71,6 +89,18 @@ class Settings(BaseSettings):
         if not self.use_mock_ai:
             return True
         return importlib.util.find_spec("faster_whisper") is not None
+
+    @property
+    def should_seed_demo_data(self) -> bool:
+        """Habilita seed demonstrativo fora de produção, salvo override explícito."""
+        if self.seed_demo_data is not None:
+            return self.seed_demo_data
+        return self.app_env != "production"
+
+    @property
+    def should_expose_docs(self) -> bool:
+        """Oculta Swagger/ReDoc automaticamente em ambiente de produção."""
+        return self.app_env != "production"
 
     @property
     def cors_origins_list(self) -> list[str]:

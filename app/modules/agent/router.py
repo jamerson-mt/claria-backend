@@ -1,8 +1,21 @@
 """Rotas HTTP do módulo Agent para calibragem, interações pedagógicas e telemetria MAPE-K."""
 
+from collections import deque
+from time import monotonic
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,11 +26,14 @@ from app.adapters import (
     AIAdapterBundle,
     get_ai_adapters,
 )
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.modules.agent.pedagogic_service import PedagogicService
 from app.modules.agent.schemas import (
     AgentInteractionResponse,
     AgentInteractRequest,
+    AlphabetValidateRequest,
+    AlphabetValidateResponse,
     CalibrationRequest,
     CalibrationResponse,
     SpeakRequest,
@@ -29,6 +45,34 @@ from app.modules.agent.schemas import (
 )
 
 router = APIRouter()
+
+_RATE_LIMIT_WINDOW_SECONDS = 60.0
+_RATE_LIMIT_BUCKETS: dict[str, deque[float]] = {}
+
+
+def enforce_agent_rate_limit(request: Request) -> None:
+    """Limita requisições excessivas nas rotas de IA para proteger custos em produção."""
+    settings = get_settings()
+    if settings.app_env == "test" or settings.agent_rate_limit_per_minute <= 0:
+        return
+
+    forwarded_for = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    client_key = forwarded_for or (request.client.host if request.client else "unknown")
+    now = monotonic()
+    bucket = _RATE_LIMIT_BUCKETS.setdefault(client_key, deque())
+    cutoff = now - _RATE_LIMIT_WINDOW_SECONDS
+    while bucket and bucket[0] < cutoff:
+        bucket.popleft()
+
+    if len(bucket) >= settings.agent_rate_limit_per_minute:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Muitas requisições em sequência. Aguarde alguns segundos e tente novamente.",
+        )
+    bucket.append(now)
+
+
+RateLimitDep = Annotated[None, Depends(enforce_agent_rate_limit)]
 
 
 def get_pedagogic_service(
@@ -101,6 +145,7 @@ async def ingest_telemetry(
 async def interact_text(
     request: AgentInteractRequest,
     service: PedagogicServiceDep,
+    _rate_limit: RateLimitDep,
 ) -> AgentInteractionResponse:
     """Processa uma interação textual com retorno unificado (adaptações, ações e voz)."""
     try:
@@ -130,6 +175,7 @@ async def interact_voice(
         ),
     ],
     service: PedagogicServiceDep,
+    _rate_limit: RateLimitDep,
 ) -> AgentInteractionResponse:
     """Recebe áudio do aluno, transcreve com Whisper local e devolve ações/adaptações/voz."""
     try:
@@ -140,7 +186,13 @@ async def interact_voice(
             detail=exc.errors(),
         ) from exc
 
-    audio_bytes = await audio.read()
+    max_bytes = max(1, get_settings().max_voice_upload_mb) * 1024 * 1024
+    audio_bytes = await audio.read(max_bytes + 1)
+    if len(audio_bytes) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="O áudio enviado excede o tamanho máximo permitido.",
+        )
     try:
         return await service.interact_voice(
             audio_bytes=audio_bytes,
@@ -157,28 +209,70 @@ async def interact_voice(
 async def get_generated_audio(
     audio_id: str,
     service: PedagogicServiceDep,
+    range_header: Annotated[str | None, Header(alias="Range")] = None,
 ) -> Response:
-    """Entrega o áudio TTS em cache por URI direta para ExoPlayer/AVPlayer (React Native)."""
+    """Entrega o áudio TTS em cache com suporte real a HTTP Range (ExoPlayer/AVPlayer)."""
     cached = service.get_cached_audio(audio_id)
     if cached is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Áudio não encontrado ou expirado.",
         )
+
+    data = cached.audio_bytes
+    total = len(data)
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=300",
+    }
+
+    if range_header and range_header.startswith("bytes="):
+        spec = range_header.removeprefix("bytes=").split(",")[0].strip()
+        start_str, _, end_str = spec.partition("-")
+        try:
+            start = int(start_str) if start_str else 0
+            end = int(end_str) if end_str else total - 1
+        except ValueError:
+            start, end = 0, total - 1
+        if 0 <= start < total:
+            end = min(end, total - 1)
+            chunk = data[start : end + 1]
+            return Response(
+                content=chunk,
+                status_code=status.HTTP_206_PARTIAL_CONTENT,
+                media_type=cached.mime_type,
+                headers={
+                    **base_headers,
+                    "Content-Range": f"bytes {start}-{end}/{total}",
+                    "Content-Length": str(len(chunk)),
+                },
+            )
+
     return Response(
-        content=cached.audio_bytes,
+        content=data,
         media_type=cached.mime_type,
         headers={
-            "Accept-Ranges": "bytes",
-            "Cache-Control": "private, max-age=300",
+            **base_headers,
+            "Content-Length": str(total),
         },
     )
+
+
+@router.post("/alphabet/validate", response_model=AlphabetValidateResponse)
+async def validate_alphabet_word(
+    request: AlphabetValidateRequest,
+    service: PedagogicServiceDep,
+    _rate_limit: RateLimitDep,
+) -> AlphabetValidateResponse:
+    """Valida e modera uma letra ou palavra digitada na atividade de Alfabeto."""
+    return await service.validate_alphabet_input(request)
 
 
 @router.post("/speak/prepare", response_model=SpeechPayload)
 async def prepare_speech(
     request: SpeakRequest,
     service: PedagogicServiceDep,
+    _rate_limit: RateLimitDep,
 ) -> SpeechPayload:
     """Sintetiza a voz Layla no backend (com cache) e devolve audio_url pronto para o app."""
     try:
@@ -192,6 +286,7 @@ async def prepare_speech(
 async def speak_text(
     request: SpeakRequest,
     service: PedagogicServiceDep,
+    _rate_limit: RateLimitDep,
 ) -> StreamingResponse:
     """Endpoint seguro de streaming TTS via backend (ElevenLabs ou Mock), sem expor chaves."""
     stream = service.stream_speech(request)

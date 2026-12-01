@@ -2,21 +2,24 @@
 
 import ast
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import app.modules.access.models  # noqa: F401
 from app.core.database import Base, get_db
 from app.main import create_app
+from app.modules.access.models import AuthSession, TabletPairing
 from app.modules.access.service import seed_default_data
 
 
 @pytest_asyncio.fixture
-async def access_client() -> AsyncIterator[httpx.AsyncClient]:
+async def access_env() -> AsyncIterator[tuple[httpx.AsyncClient, async_sessionmaker[AsyncSession]]]:
     """Cria instância FastAPI isolada em SQLite em memória já populada com seed inicial."""
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", future=True)
     async with engine.begin() as conn:
@@ -42,9 +45,17 @@ async def access_client() -> AsyncIterator[httpx.AsyncClient]:
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        yield client
+        yield client, session_factory
 
     await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def access_client(
+    access_env: tuple[httpx.AsyncClient, async_sessionmaker[AsyncSession]],
+) -> AsyncIterator[httpx.AsyncClient]:
+    client, _ = access_env
+    yield client
 
 
 async def _login_headers(
@@ -155,18 +166,19 @@ async def test_full_realtime_pairing_calibration_and_unpair_code_rotation(
     assert reg.status_code == 200
     tablet = reg.json()
     assert tablet["status"] == "waiting"
-    assert tablet["code"] == "14"
+    first_code = tablet["code"]
+    assert len(first_code) == 2 and first_code.isdigit() and first_code != "00"
     first_pairing_id = tablet["pairing_id"]
 
-    # Re-registro do mesmo device na mesma turma preserva o código 14
+    # Re-registro do mesmo device na mesma turma preserva o mesmo código
     reg_again = await access_client.post(
         "/api/v1/access/tablets/register",
         json={"device_id": "tablet-sala-01", "classroom_id": "turma-eja-a"},
     )
-    assert reg_again.json()["code"] == "14"
+    assert reg_again.json()["code"] == first_code
     assert reg_again.json()["pairing_id"] == first_pairing_id
 
-    # 2. Professora vê tablet 14 aguardando e libera para Dona Maria
+    # 2. Professora vê tablet aguardando e libera para Dona Maria
     prof_headers = await _login_headers(access_client, "professora@claria.edu.br")
     live = await access_client.get(
         "/api/v1/access/classrooms/turma-eja-a/live", headers=prof_headers
@@ -174,7 +186,7 @@ async def test_full_realtime_pairing_calibration_and_unpair_code_rotation(
     assert live.status_code == 200
     live_data = live.json()
     assert live_data["present_count"] == 0
-    assert [t["code"] for t in live_data["waiting_tablets"]] == ["14"]
+    assert [t["code"] for t in live_data["waiting_tablets"]] == [first_code]
 
     paired = await access_client.post(
         "/api/v1/access/classrooms/turma-eja-a/pair",
@@ -223,7 +235,7 @@ async def test_full_realtime_pairing_calibration_and_unpair_code_rotation(
     assert unpaired_data["present_count"] == 0
     assert len(unpaired_data["waiting_tablets"]) == 1
     new_code = unpaired_data["waiting_tablets"][0]["code"]
-    assert new_code != "14"
+    assert new_code != first_code
 
     # Tablet consultando pelo pairing_id antigo recebe automaticamente o novo código
     rotated = await access_client.get(f"/api/v1/access/tablets/{first_pairing_id}/status")
@@ -343,3 +355,141 @@ async def test_admin_mvp_creates_teacher_classroom_and_enrolls_student(
     )
     assert live.status_code == 200
     assert [s["preferred_name"] for s in live.json()["students"]] == ["Dona Tereza"]
+
+
+@pytest.mark.asyncio
+async def test_different_devices_never_reuse_recent_code_or_inherit_session(
+    access_client: httpx.AsyncClient,
+) -> None:
+    prof_headers = await _login_headers(access_client, "professora@claria.edu.br")
+
+    # Tablet A recebe um número e é pareado com Dona Maria
+    reg_a = await access_client.post(
+        "/api/v1/access/tablets/register",
+        json={"device_id": "tablet-device-A", "classroom_id": "turma-eja-a"},
+    )
+    assert reg_a.status_code == 200
+    code_a = reg_a.json()["code"]
+    pairing_a = reg_a.json()["pairing_id"]
+
+    paired = await access_client.post(
+        "/api/v1/access/classrooms/turma-eja-a/pair",
+        headers=prof_headers,
+        json={"pairing_id": pairing_a, "student_id": "dona-maria"},
+    )
+    assert paired.status_code == 200
+
+    # Tablet A se desconecta
+    rel = await access_client.post(f"/api/v1/access/tablets/{pairing_a}/release")
+    assert rel.status_code == 204
+
+    # Tablet B entra logo em seguida: não pode receber o mesmo número do Tablet A nem logar direto
+    reg_b = await access_client.post(
+        "/api/v1/access/tablets/register",
+        json={"device_id": "tablet-device-B", "classroom_id": "turma-eja-a"},
+    )
+    assert reg_b.status_code == 200
+    assert reg_b.json()["status"] == "waiting"
+    assert reg_b.json()["student"] is None
+    assert reg_b.json()["code"] != code_a
+
+    # Tablet A consultando status antigo recebe status=released sem herdar sessão
+    old_status = await access_client.get(f"/api/v1/access/tablets/{pairing_a}/status")
+    assert old_status.status_code == 200
+    assert old_status.json()["status"] == "released"
+    assert old_status.json()["student"] is None
+
+
+@pytest.mark.asyncio
+async def test_auth_token_and_waiting_tablet_expire_automatically(
+    access_env: tuple[httpx.AsyncClient, async_sessionmaker[AsyncSession]],
+) -> None:
+    client, session_factory = access_env
+
+    # 1. Login emite token com expiração curta (<= 2h) e falha após expirar
+    login_resp = await client.post(
+        "/api/v1/access/auth/login",
+        json={"email": "professora@claria.edu.br", "password": "claria123"},
+    )
+    assert login_resp.status_code == 200
+    token = login_resp.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Força expiração no banco
+    async with session_factory() as db:
+        await db.execute(
+            update(AuthSession)
+            .where(AuthSession.token == token)
+            .values(expires_at=datetime.now(UTC) - timedelta(minutes=1))
+        )
+        await db.commit()
+
+    expired_me = await client.get("/api/v1/access/auth/me", headers=headers)
+    assert expired_me.status_code == 401
+
+    # 2. Novo login para verificar expiração de tablet inativo na fila
+    fresh_headers = await _login_headers(client, "professora@claria.edu.br")
+    reg = await client.post(
+        "/api/v1/access/tablets/register",
+        json={"device_id": "tablet-abandoned", "classroom_id": "turma-eja-a"},
+    )
+    assert reg.status_code == 200
+    pairing_id = reg.json()["pairing_id"]
+
+    # Simula tablet abandonado sem heartbeat por 5 minutos
+    async with session_factory() as db:
+        await db.execute(
+            update(TabletPairing)
+            .where(TabletPairing.id == pairing_id)
+            .values(last_seen_at=datetime.now(UTC) - timedelta(minutes=5))
+        )
+        await db.commit()
+
+    # Não aparece mais em tablets aguardando e não pode ser pareado
+    live = await client.get("/api/v1/access/classrooms/turma-eja-a/live", headers=fresh_headers)
+    assert live.status_code == 200
+    assert live.json()["waiting_tablets"] == []
+
+    pair_attempt = await client.post(
+        "/api/v1/access/classrooms/turma-eja-a/pair",
+        headers=fresh_headers,
+        json={"pairing_id": pairing_id, "student_id": "dona-maria"},
+    )
+    assert pair_attempt.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_enroll_fundamental_student_with_inclusive_signals(
+    access_client: httpx.AsyncClient,
+) -> None:
+    """Garante suporte a faixas etárias do Ensino Fundamental (6–10) e sinais de inclusão."""
+    admin_headers = await _login_headers(access_client, "gestor@claria.edu.br")
+
+    created_class = await access_client.post(
+        "/api/v1/access/admin/classrooms",
+        headers=admin_headers,
+        json={
+            "name": "2º Ano A — Alfabetização",
+            "shift": "manha",
+            "code": "2A-MANHA",
+            "teacher_ids": ["user-prof-mariana"],
+        },
+    )
+    assert created_class.status_code == 201
+    classroom_id = created_class.json()["id"]
+
+    enrolled = await access_client.post(
+        f"/api/v1/access/admin/classrooms/{classroom_id}/students",
+        headers=admin_headers,
+        json={
+            "preferred_name": "Lucas",
+            "full_name": "Lucas Gabriel",
+            "age_group": "6–10",
+            "difficulties": ["TDAH", "Dislexia", "Prefere áudio"],
+        },
+    )
+    assert enrolled.status_code == 201
+    student = enrolled.json()
+    assert student["age_group"] == "6–10"
+    assert "TDAH" in student["difficulties"]
+    assert "Dislexia" in student["difficulties"]

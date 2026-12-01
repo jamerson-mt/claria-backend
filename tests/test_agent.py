@@ -876,3 +876,341 @@ async def test_elevenlabs_adapter_v4_turbo_cascade_and_disk_cache(tmp_path: Path
     assert second.audio_bytes == first.audio_bytes
     assert second.provider == "elevenlabs:eleven_flash_v2_5:disk-cache"
     assert len(calls) == 2  # nenhuma nova chamada HTTP à ElevenLabs
+
+
+@pytest.mark.asyncio
+async def test_alphabet_validation_allows_safe_words_and_blocks_illicit_or_obfuscated_terms(
+    client: httpx.AsyncClient,
+) -> None:
+    # 1. Letra isolada com fonética PT-BR (incluindo ç)
+    letter_resp = await client.post("/api/v1/agent/alphabet/validate", json={"text": "ç"})
+    assert letter_resp.status_code == 200
+    letter_data = letter_resp.json()
+    assert letter_data["allowed"] is True
+    assert letter_data["kind"] == "letter"
+    assert letter_data["display_text"] == "Ç"
+    assert letter_data["phonetic_letter"] == "cê cedilha"
+
+    # 2. Palavras cotidianas e palavras com falsos positivos clássicos (Scunthorpe)
+    for safe_word in ("casa", "Abacaxi", "computador", "educação", "óculos", "sexta", "faca"):
+        resp = await client.post("/api/v1/agent/alphabet/validate", json={"text": safe_word})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["allowed"] is True, f"Palavra segura bloqueada indevidamente: {safe_word}"
+        assert body["kind"] == "word"
+        assert len(body["spelling"]) == len(body["display_text"])
+
+    # 3. Palavrões, drogas ilícitas, violência e tentativas de ofuscação (leetspeak/separadores)
+    blocked_terms = (
+        "porra",
+        "p0rr4",
+        "p.o.r.r.a",
+        "pooooorra",
+        "c@r@lho",
+        "maconha",
+        "c0c41n4",
+        "traficante",
+        "suicídio",
+        "foda-se",
+        "fdp",
+    )
+    for bad_term in blocked_terms:
+        resp = await client.post("/api/v1/agent/alphabet/validate", json={"text": bad_term})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["allowed"] is False, f"Termo ilícito deveria ser bloqueado: {bad_term}"
+        assert body["reason_code"] == "blocked_content"
+        assert body["display_text"] == ""
+        assert body["spelling"] == []
+
+    # 4. Formato inválido (URL ou números)
+    invalid_resp = await client.post(
+        "/api/v1/agent/alphabet/validate", json={"text": "https://site.com"}
+    )
+    assert invalid_resp.status_code == 200
+    assert invalid_resp.json()["allowed"] is False
+    assert invalid_resp.json()["reason_code"] == "invalid_format"
+
+
+@pytest.mark.asyncio
+async def test_alphabet_screen_agent_actions_stay_in_context_and_moderate_voice_words(
+    client: httpx.AsyncClient,
+) -> None:
+    alphabet_context = {
+        "current_screen": "student_alphabet",
+        "available_options": [
+            {"id": "vowels", "label": "vogais", "text": "As cinco vogais"},
+            {"id": "custom-input", "label": "palavra", "text": "Digitar letra ou palavra"},
+        ],
+        "available_actions": [
+            "ACTIVITY_ACTION",
+            "SELECT_OPTION",
+            "NAVIGATE",
+            "SET_PREFERENCE",
+            "REPEAT_AUDIO",
+            "TOGGLE_MIC",
+        ],
+        "extra": {
+            "student_name": "Dona Maria",
+            "subview": "letters",
+            "selected_letter": "A",
+            "active_word": "",
+        },
+    }
+
+    # 1. "Me ensina as vogais" deve emitir ACTIVITY_ACTION(teach_vowels), NUNCA SET_PREFERENCE
+    vowels_resp = await client.post(
+        "/api/v1/agent/interact",
+        json={
+            "student_id": "aluno-alfabeto-1",
+            "message": "me ensina as vogais",
+            "ui_context": alphabet_context,
+            "include_audio": False,
+        },
+    )
+    assert vowels_resp.status_code == 200
+    vowels_actions = vowels_resp.json()["frontend_actions"]
+    assert not any(a["type"] == "SET_PREFERENCE" for a in vowels_actions)
+    assert any(
+        a["type"] == "ACTIVITY_ACTION" and a["params"].get("command") == "teach_vowels"
+        for a in vowels_actions
+    )
+
+    # 2. "Quero conhecer a letra M" abre a letra M diretamente
+    letter_resp = await client.post(
+        "/api/v1/agent/interact",
+        json={
+            "student_id": "aluno-alfabeto-1",
+            "message": "quero conhecer a letra M",
+            "ui_context": alphabet_context,
+            "include_audio": False,
+        },
+    )
+    assert letter_resp.status_code == 200
+    letter_actions = letter_resp.json()["frontend_actions"]
+    assert any(
+        a["type"] == "ACTIVITY_ACTION"
+        and a["params"].get("command") == "open_letter"
+        and a["params"].get("letter") == "M"
+        for a in letter_actions
+    )
+
+    # 3. "Quero conhecer a palavra escola" emite spell_word com Escola
+    word_resp = await client.post(
+        "/api/v1/agent/interact",
+        json={
+            "student_id": "aluno-alfabeto-1",
+            "message": "quero conhecer a palavra escola",
+            "ui_context": alphabet_context,
+            "include_audio": False,
+        },
+    )
+    assert word_resp.status_code == 200
+    word_actions = word_resp.json()["frontend_actions"]
+    assert any(
+        a["type"] == "ACTIVITY_ACTION"
+        and a["params"].get("command") == "spell_word"
+        and a["params"].get("word") == "Escola"
+        for a in word_actions
+    )
+
+    # 4. Palavra ilícita via comando de voz é bloqueada no servidor (nenhuma ACTIVITY_ACTION)
+    blocked_resp = await client.post(
+        "/api/v1/agent/interact",
+        json={
+            "student_id": "aluno-alfabeto-1",
+            "message": "soletra porra",
+            "ui_context": alphabet_context,
+            "include_audio": False,
+        },
+    )
+    assert blocked_resp.status_code == 200
+    blocked_body = blocked_resp.json()
+    assert not any(a["type"] == "ACTIVITY_ACTION" for a in blocked_body["frontend_actions"])
+    assert "não pode ser usada" in blocked_body["assistant_message"].lower()
+
+
+@pytest.mark.asyncio
+async def test_elevenlabs_isolated_vowel_uses_crisp_neutral_profile(tmp_path: Path) -> None:
+    """Garante que vogais isoladas nunca saem como interjeições arrastadas ('ah'/'oh')."""
+    from app.adapters.elevenlabs_adapter import ElevenLabsTTSAdapter
+
+    calls: list[dict[str, object]] = []
+
+    class _FakeTTS:
+        def convert(self, **kwargs: object):
+            calls.append(dict(kwargs))
+
+            async def _gen():
+                yield b"ID3-crisp-letter"
+
+            return _gen()
+
+    class _FakeClient:
+        text_to_speech = _FakeTTS()
+
+    adapter = ElevenLabsTTSAdapter(
+        api_key="sk_test_fake",
+        cache_dir=tmp_path / ".cache" / "audio",
+    )
+    adapter._client = _FakeClient()  # type: ignore[assignment]
+
+    await adapter.synthesize("ah", speech_rate=0.82)
+    await adapter.synthesize("ó.", speech_rate=0.82)
+
+    assert calls[0]["text"] == "Á."
+    assert calls[0]["voice_settings"].stability == pytest.approx(0.92)  # type: ignore[union-attr]
+    assert calls[0]["voice_settings"].style == pytest.approx(0.0)  # type: ignore[union-attr]
+    assert calls[0]["voice_settings"].speed == pytest.approx(1.0)  # type: ignore[union-attr]
+    assert isinstance(calls[0]["next_text"], str)
+
+    assert calls[1]["text"] == "Ó."
+    assert calls[1]["voice_settings"].stability == pytest.approx(0.92)  # type: ignore[union-attr]
+
+
+@pytest.mark.asyncio
+async def test_reading_screen_agent_actions_stay_in_context(
+    client: httpx.AsyncClient,
+) -> None:
+    reading_context = {
+        "current_screen": "student_reading",
+        "question_id": "reading_1",
+        "question_prompt": "O que o morador precisa levar para participar da campanha no sábado?",
+        "available_options": [
+            {"id": "opt_A", "label": "A", "text": "Comprovante de residência e título de eleitor."},
+            {"id": "opt_B", "label": "B", "text": "Documento com foto e cartão do SUS."},
+            {"id": "opt_C", "label": "C", "text": "Carteira de trabalho e certidão de nascimento."},
+            {"id": "opt_D", "label": "D", "text": "Apenas o cartão de vacinação antigo."},
+        ],
+        "available_actions": [
+            "ACTIVITY_ACTION",
+            "SELECT_OPTION",
+            "SUBMIT_ANSWER",
+            "NEXT_QUESTION",
+            "PREVIOUS_QUESTION",
+            "REQUEST_HINT",
+            "REPEAT_AUDIO",
+            "NAVIGATE",
+            "SET_PREFERENCE",
+            "TOGGLE_MIC",
+        ],
+        "extra": {
+            "student_name": "Seu José",
+            "question_number": 1,
+            "total_questions": 5,
+            "simplified_mode": False,
+            "chunk_mode": False,
+            "focus_mode": False,
+        },
+    }
+
+    # 1. "Lê o texto pra mim" emite ACTIVITY_ACTION(read_text), NUNCA SET_PREFERENCE
+    read_resp = await client.post(
+        "/api/v1/agent/interact",
+        json={
+            "student_id": "aluno-leitura-1",
+            "message": "lê o texto pra mim",
+            "ui_context": reading_context,
+            "include_audio": False,
+        },
+    )
+    assert read_resp.status_code == 200
+    read_actions = read_resp.json()["frontend_actions"]
+    assert not any(a["type"] == "SET_PREFERENCE" for a in read_actions)
+    assert any(
+        a["type"] == "ACTIVITY_ACTION" and a["params"].get("command") == "read_text"
+        for a in read_actions
+    )
+
+    # 2. "Simplifica o texto" emite toggle_simplified=True
+    simp_resp = await client.post(
+        "/api/v1/agent/interact",
+        json={
+            "student_id": "aluno-leitura-1",
+            "message": "simplifica o texto",
+            "ui_context": reading_context,
+            "include_audio": False,
+        },
+    )
+    assert simp_resp.status_code == 200
+    assert any(
+        a["type"] == "ACTIVITY_ACTION"
+        and a["params"].get("command") == "toggle_simplified"
+        and a["params"].get("enabled") is True
+        for a in simp_resp.json()["frontend_actions"]
+    )
+
+    # 3. "Marca a letra B e confirma" emite SELECT_OPTION(opt_B) + SUBMIT_ANSWER
+    ans_resp = await client.post(
+        "/api/v1/agent/interact",
+        json={
+            "student_id": "aluno-leitura-1",
+            "message": "marca a letra B e confirma",
+            "ui_context": reading_context,
+            "include_audio": False,
+        },
+    )
+    assert ans_resp.status_code == 200
+    ans_actions = ans_resp.json()["frontend_actions"]
+    assert any(
+        a["type"] == "SELECT_OPTION" and a["target_id"] == "opt_B" for a in ans_actions
+    )
+    assert any(a["type"] == "SUBMIT_ANSWER" for a in ans_actions)
+
+
+def test_prompt_adapts_to_fundamental_eja_and_accessibility_signals() -> None:
+    """Prompt v1.3.0 adapta tom para Ensino Fundamental vs EJA e necessidades de acessibilidade."""
+    from app.core.config import Settings
+    from app.modules.agent.prompts import build_system_instruction
+    from app.modules.agent.schemas import (
+        InputModality,
+        InteractionMode,
+        LiteracyLevel,
+        PedagogicStrategy,
+        TextComplexity,
+        UIAdaptations,
+    )
+
+    adaptations = UIAdaptations(
+        interaction_mode=InteractionMode.HIBRIDO,
+        scaffolding_level=2,
+        font_scale=1.15,
+        high_contrast=False,
+        simplified_layout=True,
+        auto_read_aloud=True,
+        auto_listen_after_speech=True,
+        speech_rate=0.95,
+        text_complexity=TextComplexity.SIMPLES,
+    )
+    fund_prompt = build_system_instruction(
+        adaptations=adaptations,
+        strategy=PedagogicStrategy.STEP_BY_STEP,
+        literacy_level=LiteracyLevel.INICIANTE,
+        learning_goal="Aprender sílabas e leitura",
+        input_modality=InputModality.VOICE,
+        audience_profile="fundamental",
+        age_group="6–10",
+        difficulties=["TEA (Autismo)", "TDAH", "Baixa visão"],
+    )
+    assert "Ensino Fundamental" in fund_prompt
+    assert "TEA/Autismo" in fund_prompt
+    assert "TDAH" in fund_prompt
+    assert "Baixa visão" in fund_prompt
+
+    eja_prompt = build_system_instruction(
+        adaptations=adaptations,
+        strategy=PedagogicStrategy.DIRECT,
+        literacy_level=LiteracyLevel.INTERMEDIARIO,
+        learning_goal=None,
+        input_modality=InputModality.TEXT,
+        audience_profile="eja",
+        age_group="30–59",
+        difficulties=["Dificuldade motora"],
+    )
+    assert "Educação de Jovens e Adultos (EJA)" in eja_prompt
+    assert "NUNCA use tom infantilizado" in eja_prompt
+    assert "Dificuldade motora" in eja_prompt
+
+    prod_settings = Settings(app_env="production")
+    assert prod_settings.should_seed_demo_data is False
+    assert prod_settings.should_expose_docs is False

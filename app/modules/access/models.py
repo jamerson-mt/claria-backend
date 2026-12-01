@@ -38,7 +38,7 @@ class AccessUser(Base):
     password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
     role: Mapped[str] = mapped_column(String(32), nullable=False)  # "admin" | "teacher"
     school_name: Mapped[str] = mapped_column(
-        String(160), default="Escola Municipal ClarIA — EJA", nullable=False
+        String(160), default="Escola ClarIA", nullable=False
     )
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
@@ -82,7 +82,7 @@ class Classroom(Base):
     shift: Mapped[str] = mapped_column(String(32), default="noite", nullable=False)
     code: Mapped[str] = mapped_column(String(24), unique=True, index=True, nullable=False)
     school_name: Mapped[str] = mapped_column(
-        String(160), default="Escola Municipal ClarIA — EJA", nullable=False
+        String(160), default="Escola ClarIA", nullable=False
     )
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 

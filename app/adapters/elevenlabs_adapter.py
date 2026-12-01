@@ -36,13 +36,42 @@ LANGUAGE_CODE_MODELS = frozenset({"eleven_v4_turbo", "eleven_flash_v2_5", "eleve
 DEFAULT_SPEECH_RATE = 0.96
 MIN_ELEVENLABS_SPEED = 0.92
 MAX_ELEVENLABS_SPEED = 1.15
-VOICE_TUNING_TAG = "ptbr-clariia-v4"
+VOICE_TUNING_TAG = "ptbr-clariia-v5"
 PTBR_CONTEXT_PRIME = (
     "A plataforma se chama Claríia. "
     "Vamos conversar em português do Brasil com calma, clareza e boa dicção."
 )
+PTBR_LETTER_CONTEXT_PRIME = (
+    "Soletrando o alfabeto em português do Brasil com dicção seca, curta e neutra, "
+    "sem alongar as vogais: "
+)
+PTBR_LETTER_NEXT_PRIME = ", próxima letra do alfabeto."
 DEFAULT_CACHE_DIR = Path(".cache/audio")
 STREAM_CHUNK_SIZE = 16_384
+
+# Mapeamento de segurança: converte grafias antigas com 'h' ("ah", "eh", "oh", "uh")
+# que a ElevenLabs interpreta como suspiro/interjeição em vogais tônicas secas PT-BR.
+_LEGACY_INTERJECTION_VOWELS: dict[str, str] = {
+    "ah": "Á.",
+    "eh": "É.",
+    "ih": "Í.",
+    "oh": "Ó.",
+    "uh": "Ú.",
+    "a": "Á.",
+    "e": "É.",
+    "i": "Í.",
+    "o": "Ó.",
+    "u": "Ú.",
+}
+
+_ISOLATED_LETTER_TOKENS: frozenset[str] = frozenset(
+    {
+        "á", "é", "í", "ó", "ú",
+        "bê", "cê", "cê cedilha", "dê", "éfe", "gê", "agá", "jota", "cá",
+        "éle", "ême", "êne", "pê", "quê", "érre", "ésse", "tê", "vê",
+        "dáblio", "xis", "ípsilon", "zê",
+    }
+)
 
 _PTBR_PRONUNCIATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bclaria\b", re.IGNORECASE), "Claríia"),
@@ -54,9 +83,25 @@ _PTBR_PRONUNCIATION_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+def _strip_terminal_punct(value: str) -> str:
+    return value.strip().rstrip(".!?,;:").strip().lower()
+
+
+def is_isolated_letter_utterance(text: str) -> bool:
+    """Identifica pronúncias curtas de letra isolada para aplicar perfil neutro/firme."""
+    key = _strip_terminal_punct(text)
+    return key in _ISOLATED_LETTER_TOKENS or key in _LEGACY_INTERJECTION_VOWELS
+
+
 def prepare_ptbr_speech_text(text: str) -> str:
-    """Ajusta termos próprios e siglas para pronúncia natural em português do Brasil."""
+    """Ajusta termos próprios, siglas e letras isoladas para pronúncia natural em PT-BR."""
     spoken = re.sub(r"\s+", " ", text.strip())
+    bare = _strip_terminal_punct(spoken)
+    if bare in _LEGACY_INTERJECTION_VOWELS:
+        return _LEGACY_INTERJECTION_VOWELS[bare]
+    if bare in _ISOLATED_LETTER_TOKENS:
+        formatted = bare[0].upper() + bare[1:]
+        return f"{formatted}."
     for pattern, replacement in _PTBR_PRONUNCIATION_RULES:
         spoken = pattern.sub(replacement, spoken)
     return spoken
@@ -141,8 +186,18 @@ class ElevenLabsTTSAdapter:
         return round(max(MIN_ELEVENLABS_SPEED, min(MAX_ELEVENLABS_SPEED, rate)), 2)
 
     @staticmethod
-    def _build_voice_settings(speech_rate: float) -> VoiceSettings:
-        """Dicção firme, acolhedora e clara em PT-BR (evita fala arrastada no v4 Turbo)."""
+    def _build_voice_settings(
+        speech_rate: float, *, isolated_letter: bool = False
+    ) -> VoiceSettings:
+        """Dicção firme, acolhedora e clara em PT-BR (perfil seco/neutro para letras isoladas)."""
+        if isolated_letter:
+            return VoiceSettings(
+                stability=0.92,
+                similarity_boost=0.85,
+                style=0.0,
+                use_speaker_boost=True,
+                speed=1.0,
+            )
         clamped_speed = max(MIN_ELEVENLABS_SPEED, min(MAX_ELEVENLABS_SPEED, speech_rate))
         return VoiceSettings(
             stability=0.70,
@@ -251,6 +306,7 @@ class ElevenLabsTTSAdapter:
         text: str,
         model_id: str,
         voice_settings: VoiceSettings,
+        isolated_letter: bool = False,
     ) -> dict[str, object]:
         spoken_text = prepare_ptbr_speech_text(text)
         kwargs: dict[str, object] = {
@@ -260,8 +316,12 @@ class ElevenLabsTTSAdapter:
             "output_format": self._output_format,
             "voice_settings": voice_settings,
             "apply_text_normalization": "on",
-            "previous_text": PTBR_CONTEXT_PRIME,
+            "previous_text": (
+                PTBR_LETTER_CONTEXT_PRIME if isolated_letter else PTBR_CONTEXT_PRIME
+            ),
         }
+        if isolated_letter:
+            kwargs["next_text"] = PTBR_LETTER_NEXT_PRIME
         if model_id in LANGUAGE_CODE_MODELS:
             kwargs["language_code"] = "pt"
         return kwargs
@@ -274,7 +334,8 @@ class ElevenLabsTTSAdapter:
         speech_rate: float = DEFAULT_SPEECH_RATE,
     ) -> AsyncIterator[bytes]:
         """Faz streaming de chunks MP3 (priorizando cache em disco e cascata v4 Turbo -> Flash)."""
-        resolved_speed = self._resolve_speed(speech_rate)
+        isolated_letter = is_isolated_letter_utterance(text)
+        resolved_speed = 1.0 if isolated_letter else self._resolve_speed(speech_rate)
 
         cached = await self._get_cached_audio(
             voice_id=voice_id,
@@ -287,7 +348,9 @@ class ElevenLabsTTSAdapter:
                 yield cached_bytes[idx : idx + STREAM_CHUNK_SIZE]
             return
 
-        voice_settings = self._build_voice_settings(resolved_speed)
+        voice_settings = self._build_voice_settings(
+            resolved_speed, isolated_letter=isolated_letter
+        )
         last_error: Exception | None = None
 
         for candidate_voice in self._candidate_voices(voice_id):
@@ -300,6 +363,7 @@ class ElevenLabsTTSAdapter:
                         text=text,
                         model_id=model_id,
                         voice_settings=voice_settings,
+                        isolated_letter=isolated_letter,
                     )
                     audio_stream = self._client.text_to_speech.convert(**kwargs)  # type: ignore[arg-type]
                     async for chunk in audio_stream:
@@ -361,7 +425,8 @@ class ElevenLabsTTSAdapter:
         speech_rate: float = DEFAULT_SPEECH_RATE,
     ) -> TTSSynthesisResult:
         """Sintetiza (ou lê do cache em disco) o MP3 completo para entrega via audio_url/base64."""
-        resolved_speed = self._resolve_speed(speech_rate)
+        isolated_letter = is_isolated_letter_utterance(text)
+        resolved_speed = 1.0 if isolated_letter else self._resolve_speed(speech_rate)
         cached = await self._get_cached_audio(
             voice_id=voice_id,
             text=text,

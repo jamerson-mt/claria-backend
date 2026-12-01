@@ -1,0 +1,47 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: claria-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      APP_ENV: production
+      DATABASE_URL: sqlite+aiosqlite:////app/data/claria.db
+      TTS_CACHE_DIR: /app/.cache/audio
+    ports:
+      - "127.0.0.1:8080:8000"
+    volumes:
+      - claria_db_data:/app/data
+      - claria_tts_cache:/app/.cache/audio
+      - claria_whisper_cache:/home/claria/.cache/huggingface
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 4
+      start_period: 25s
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: claria-caddy
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  claria_db_data:
+  claria_tts_cache:
+  claria_whisper_cache:
+  caddy_data:
+  caddy_config:

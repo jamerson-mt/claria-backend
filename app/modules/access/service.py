@@ -12,6 +12,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import get_settings
 from app.modules.access.models import (
     AccessUser,
     AuthSession,
@@ -45,29 +46,8 @@ from app.modules.access.schemas import (
     WaitingTabletResponse,
 )
 
-PREFERRED_PAIRING_CODES = [
-    "14",
-    "27",
-    "08",
-    "32",
-    "45",
-    "19",
-    "56",
-    "63",
-    "71",
-    "84",
-    "29",
-    "48",
-    "52",
-    "37",
-    "64",
-    "91",
-    "16",
-    "23",
-]
-
-SESSION_TTL_HOURS = 24 * 7
-DEFAULT_SCHOOL_NAME = "Escola Municipal ClarIA — EJA"
+ALL_PAIRING_CODES = [f"{number:02d}" for number in range(1, 100)]
+DEFAULT_SCHOOL_NAME = "Escola ClarIA"
 
 
 class AccessError(Exception):
@@ -158,6 +138,34 @@ def _student_to_response(
         paired_code=active_pairing.code if active_pairing else None,
         pairing_id=active_pairing.id if active_pairing else None,
     )
+
+
+async def bootstrap_production_admin(db: AsyncSession) -> bool:
+    """Cria o primeiro gestor escolar real em produção usando variáveis de ambiente.
+
+    Idempotente: só cria quando a tabela `access_users` está vazia e
+    `BOOTSTRAP_ADMIN_EMAIL` + `BOOTSTRAP_ADMIN_PASSWORD` estão preenchidos.
+    """
+    settings = get_settings()
+    email = settings.bootstrap_admin_email.strip().lower()
+    password = settings.bootstrap_admin_password.strip()
+    if not email or not password:
+        return False
+
+    existing = await db.scalar(select(AccessUser.id).limit(1))
+    if existing is not None:
+        return False
+
+    admin = AccessUser(
+        name=settings.bootstrap_admin_name.strip() or "Gestão Escolar",
+        email=email,
+        password_hash=hash_password(password),
+        role=UserRole.ADMIN.value,
+        school_name=settings.bootstrap_school_name.strip() or DEFAULT_SCHOOL_NAME,
+    )
+    db.add(admin)
+    await db.commit()
+    return True
 
 
 async def seed_default_data(db: AsyncSession) -> None:
@@ -296,7 +304,13 @@ class AccessService:
     # Autenticação
     # -----------------------------------------------------------------------
 
+    async def _prune_expired_auth_sessions(self) -> None:
+        """Remove tokens de autenticação já expirados para evitar sessões zumbis."""
+        now = _utcnow()
+        await self._db.execute(delete(AuthSession).where(AuthSession.expires_at <= now))
+
     async def login(self, request: LoginRequest) -> LoginResponse:
+        await self._prune_expired_auth_sessions()
         email = request.email.strip().lower()
         user = await self._db.scalar(
             select(AccessUser).where(AccessUser.email == email, AccessUser.active.is_(True))
@@ -309,8 +323,10 @@ class AccessService:
         if request.expected_role == UserRole.ADMIN and user.role != UserRole.ADMIN.value:
             raise ForbiddenError("Esta conta não possui acesso de Gestão Escolar.")
 
+        settings = get_settings()
+        ttl_minutes = max(1, settings.auth_session_ttl_minutes)
         token = secrets.token_urlsafe(32)
-        expires_at = _utcnow() + timedelta(hours=SESSION_TTL_HOURS)
+        expires_at = _utcnow() + timedelta(minutes=ttl_minutes)
         auth_session = AuthSession(token=token, user_id=user.id, expires_at=expires_at)
         self._db.add(auth_session)
         await self._db.commit()
@@ -330,7 +346,7 @@ class AccessService:
         if auth_session is None or auth_session.user is None or not auth_session.user.active:
             raise UnauthorizedError("Sessão inválida. Faça login novamente.")
 
-        if _ensure_utc(auth_session.expires_at) < _utcnow():
+        if _ensure_utc(auth_session.expires_at) <= _utcnow():
             await self._db.delete(auth_session)
             await self._db.commit()
             raise UnauthorizedError("Sessão expirada. Faça login novamente.")
@@ -338,6 +354,7 @@ class AccessService:
         return auth_session.user
 
     async def logout(self, token: str) -> None:
+        await self._prune_expired_auth_sessions()
         await self._db.execute(delete(AuthSession).where(AuthSession.token == token))
         await self._db.commit()
 
@@ -399,35 +416,112 @@ class AccessService:
             teachers=teachers,
         )
 
+    async def _expire_stale_pairings(
+        self,
+        classroom_id: str | None = None,
+        *,
+        commit: bool = True,
+    ) -> int:
+        """Encerra números aguardando expirados/inativos e sessões pareadas antigas."""
+        settings = get_settings()
+        now = _utcnow()
+        waiting_max_cutoff = now - timedelta(minutes=max(1, settings.tablet_waiting_ttl_minutes))
+        waiting_idle_cutoff = now - timedelta(seconds=max(10, settings.tablet_waiting_idle_seconds))
+        paired_cutoff = now - timedelta(minutes=max(1, settings.tablet_paired_ttl_minutes))
+
+        query = select(TabletPairing).where(
+            TabletPairing.status.in_([TabletStatus.WAITING.value, TabletStatus.PAIRED.value])
+        )
+        if classroom_id:
+            query = query.where(TabletPairing.classroom_id == classroom_id)
+
+        candidates = list(await self._db.scalars(query))
+        expired_count = 0
+
+        for pairing in candidates:
+            last_seen = _ensure_utc(pairing.last_seen_at)
+            created_at = _ensure_utc(pairing.created_at)
+
+            if pairing.status == TabletStatus.WAITING.value:
+                if created_at <= waiting_max_cutoff or last_seen <= waiting_idle_cutoff:
+                    pairing.status = TabletStatus.RELEASED.value
+                    pairing.student_id = None
+                    pairing.updated_at = now
+                    expired_count += 1
+            elif pairing.status == TabletStatus.PAIRED.value:
+                paired_ref = _ensure_utc(pairing.paired_at) if pairing.paired_at else created_at
+                if paired_ref <= paired_cutoff or last_seen <= paired_cutoff:
+                    pairing.status = TabletStatus.RELEASED.value
+                    pairing.updated_at = now
+                    expired_count += 1
+
+        if expired_count > 0:
+            if commit:
+                await self._db.commit()
+            else:
+                await self._db.flush()
+
+        return expired_count
+
     async def _generate_pairing_code(
-        self, classroom_id: str, exclude_code: str | None = None
+        self,
+        classroom_id: str,
+        exclude_codes: set[str] | None = None,
     ) -> str:
+        """Gera código único de 2 dígitos sem reutilizar números ativos ou usados recentemente."""
+        settings = get_settings()
+        now = _utcnow()
+        cooldown_cutoff = now - timedelta(minutes=max(1, settings.tablet_code_cooldown_minutes))
+
+        # 1. Bloqueia qualquer código atualmente ativo (WAITING ou PAIRED) em qualquer turma
         active_codes = set(
             await self._db.scalars(
                 select(TabletPairing.code).where(
-                    TabletPairing.classroom_id == classroom_id,
                     TabletPairing.status.in_(
                         [TabletStatus.WAITING.value, TabletStatus.PAIRED.value]
                     ),
                 )
             )
         )
-        if exclude_code:
-            active_codes.add(exclude_code)
 
-        for candidate in PREFERRED_PAIRING_CODES:
-            if candidate not in active_codes:
-                return candidate
+        # 2. Bloqueia códigos liberados recentemente (cooldown) para evitar colisão entre alunos
+        recent_rows = list(
+            await self._db.scalars(
+                select(TabletPairing).where(
+                    TabletPairing.status == TabletStatus.RELEASED.value,
+                )
+            )
+        )
+        recent_codes: set[str] = set()
+        last_used_by_code: dict[str, datetime] = {}
+        for row in recent_rows:
+            ref_time = _ensure_utc(row.updated_at or row.created_at)
+            prev = last_used_by_code.get(row.code)
+            if prev is None or ref_time > prev:
+                last_used_by_code[row.code] = ref_time
+            if ref_time >= cooldown_cutoff and (
+                row.classroom_id == classroom_id or row.student_id is not None
+            ):
+                recent_codes.add(row.code)
 
-        for number in range(10, 100):
-            candidate = f"{number:02d}"
-            if candidate not in active_codes:
-                return candidate
+        blocked = set(active_codes) | recent_codes | (exclude_codes or set())
+        fresh_pool = [candidate for candidate in ALL_PAIRING_CODES if candidate not in blocked]
+        if fresh_pool:
+            return secrets.choice(fresh_pool)
 
-        for number in range(1, 10):
-            candidate = f"{number:02d}"
-            if candidate not in active_codes:
-                return candidate
+        # Fallback seguro caso todos os 99 códigos tenham sido usados na última hora:
+        # escolhe entre os inativos o menos recentemente utilizado (nunca um código ativo)
+        hard_blocked = set(active_codes) | (exclude_codes or set())
+        inactive_pool = [
+            candidate for candidate in ALL_PAIRING_CODES if candidate not in hard_blocked
+        ]
+        if inactive_pool:
+            inactive_pool.sort(
+                key=lambda code: last_used_by_code.get(
+                    code, datetime.min.replace(tzinfo=UTC)
+                )
+            )
+            return inactive_pool[0]
 
         raise ConflictError("Limite de tablets simultâneos atingido nesta turma.")
 
@@ -480,6 +574,7 @@ class AccessService:
         device_id = request.device_id.strip()
         classroom = await self._get_classroom_or_raise(request.classroom_id)
         now = _utcnow()
+        await self._expire_stale_pairings(commit=False)
 
         existing_active = list(
             await self._db.scalars(
@@ -506,8 +601,11 @@ class AccessService:
             return await self._pairing_to_tablet_status(current, classroom.name)
 
         # Caso o tablet esteja trocando de turma, libera sessões anteriores
+        exclude_codes: set[str] = set()
         for old in existing_active:
             old.status = TabletStatus.RELEASED.value
+            old.updated_at = now
+            exclude_codes.add(old.code)
 
         last_released_code = await self._db.scalar(
             select(TabletPairing.code)
@@ -519,8 +617,11 @@ class AccessService:
             .order_by(TabletPairing.updated_at.desc())
             .limit(1)
         )
+        if last_released_code:
+            exclude_codes.add(last_released_code)
 
-        code = await self._generate_pairing_code(classroom.id, exclude_code=last_released_code)
+        await self._db.flush()
+        code = await self._generate_pairing_code(classroom.id, exclude_codes=exclude_codes)
         pairing = TabletPairing(
             device_id=device_id,
             classroom_id=classroom.id,
@@ -539,12 +640,15 @@ class AccessService:
         if pairing is None:
             raise NotFoundError("Sessão do tablet não encontrada.")
 
+        now = _utcnow()
         if pairing.status != TabletStatus.RELEASED.value:
             pairing.status = TabletStatus.RELEASED.value
-            pairing.last_seen_at = _utcnow()
+            pairing.last_seen_at = now
+            pairing.updated_at = now
             await self._db.commit()
 
     async def get_tablet_status_by_pairing(self, pairing_id: str) -> TabletStatusResponse:
+        await self._expire_stale_pairings(commit=False)
         pairing = await self._db.scalar(
             select(TabletPairing)
             .options(selectinload(TabletPairing.student), selectinload(TabletPairing.classroom))
@@ -553,7 +657,9 @@ class AccessService:
         if pairing is None:
             raise NotFoundError("Pareamento de tablet não encontrado.")
 
-        # Se este pareamento foi encerrado (ex.: professor desvinculou), entrega o novo código ativo
+        # Se este pareamento foi encerrado pelo professor (unpair com rotação),
+        # entrega apenas o novo código WAITING criado depois para este mesmo device_id.
+        # Nunca associa automaticamente a uma sessão PAIRED existente.
         if pairing.status == TabletStatus.RELEASED.value:
             replacement = await self._db.scalar(
                 select(TabletPairing)
@@ -561,16 +667,16 @@ class AccessService:
                 .where(
                     TabletPairing.device_id == pairing.device_id,
                     TabletPairing.classroom_id == pairing.classroom_id,
-                    TabletPairing.status.in_(
-                        [TabletStatus.WAITING.value, TabletStatus.PAIRED.value]
-                    ),
+                    TabletPairing.status == TabletStatus.WAITING.value,
+                    TabletPairing.created_at > pairing.created_at,
                 )
                 .order_by(TabletPairing.created_at.desc())
             )
             if replacement is not None:
                 pairing = replacement
 
-        pairing.last_seen_at = _utcnow()
+        if pairing.status in (TabletStatus.WAITING.value, TabletStatus.PAIRED.value):
+            pairing.last_seen_at = _utcnow()
         await self._db.commit()
         classroom_name = pairing.classroom.name if pairing.classroom else ""
         return await self._pairing_to_tablet_status(pairing, classroom_name)
@@ -578,6 +684,7 @@ class AccessService:
     async def get_tablet_status_by_device(
         self, device_id: str, classroom_id: str | None = None
     ) -> TabletStatusResponse:
+        await self._expire_stale_pairings(classroom_id=classroom_id, commit=True)
         query = (
             select(TabletPairing)
             .options(selectinload(TabletPairing.student), selectinload(TabletPairing.classroom))
@@ -624,6 +731,7 @@ class AccessService:
     # -----------------------------------------------------------------------
 
     async def list_teacher_classrooms(self, user: AccessUser) -> list[ClassroomSummary]:
+        await self._expire_stale_pairings(commit=True)
         query = (
             select(Classroom)
             .options(
@@ -644,6 +752,7 @@ class AccessService:
     ) -> LiveClassSessionResponse:
         classroom = await self._get_classroom_or_raise(classroom_id)
         await self._assert_classroom_access(user, classroom)
+        await self._expire_stale_pairings(classroom_id=classroom.id, commit=True)
 
         active_pairings = list(
             await self._db.scalars(
@@ -696,6 +805,7 @@ class AccessService:
     ) -> LiveClassSessionResponse:
         classroom = await self._get_classroom_or_raise(classroom_id)
         await self._assert_classroom_access(user, classroom)
+        await self._expire_stale_pairings(classroom_id=classroom.id, commit=False)
 
         pairing = await self._db.scalar(
             select(TabletPairing).where(
@@ -705,8 +815,11 @@ class AccessService:
         )
         if pairing is None:
             raise NotFoundError("Tablet não encontrado nesta turma.")
-        if pairing.status != TabletStatus.WAITING.value:
-            raise ConflictError("Este tablet não está mais aguardando pareamento.")
+        if pairing.status != TabletStatus.WAITING.value or pairing.student_id is not None:
+            raise ConflictError(
+                "Este número expirou ou não está mais aguardando pareamento. "
+                "Peça um novo número na tela do aluno."
+            )
 
         student = await self._db.scalar(
             select(Student).where(
@@ -742,6 +855,7 @@ class AccessService:
     ) -> LiveClassSessionResponse:
         classroom = await self._get_classroom_or_raise(classroom_id)
         await self._assert_classroom_access(user, classroom)
+        await self._expire_stale_pairings(classroom_id=classroom.id, commit=False)
 
         pairing = await self._db.scalar(
             select(TabletPairing).where(
@@ -755,11 +869,14 @@ class AccessService:
 
         previous_code = pairing.code
         device_id = pairing.device_id
+        now = _utcnow()
         pairing.status = TabletStatus.RELEASED.value
+        pairing.updated_at = now
         await self._db.flush()
 
-        fresh_code = await self._generate_pairing_code(classroom.id, exclude_code=previous_code)
-        now = _utcnow()
+        fresh_code = await self._generate_pairing_code(
+            classroom.id, exclude_codes={previous_code}
+        )
         replacement = TabletPairing(
             device_id=device_id,
             classroom_id=classroom.id,
@@ -810,6 +927,7 @@ class AccessService:
 
     async def get_admin_overview(self, user: AccessUser) -> AdminOverviewResponse:
         self._assert_admin(user)
+        await self._expire_stale_pairings(commit=True)
 
         teachers = list(
             await self._db.scalars(
@@ -979,7 +1097,7 @@ class AccessService:
             full_name=request.full_name.strip() if request.full_name else None,
             age_group=request.age_group.value,
             difficulties_json=_sanitize_tags(request.difficulties),
-            preferences_json=[],
+            preferences_json=["ouvir"],
             calibrated=False,
         )
         self._db.add(student)

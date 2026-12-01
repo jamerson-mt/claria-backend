@@ -22,8 +22,10 @@ class ClassroomShift(StrEnum):
 
 
 class AgeGroup(StrEnum):
-    """Faixa etária do estudante da EJA."""
+    """Faixa etária do estudante (Ensino Fundamental e EJA)."""
 
+    CHILD = "6–10"
+    PRE_TEEN = "11–14"
     YOUNG_ADULT = "15–29"
     ADULT = "30–59"
     SENIOR = "60+"
